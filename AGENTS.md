@@ -54,9 +54,9 @@ in case a recipe needs a specific call.
 
 ## Overview
 
-Claude SEO is a Tier 4 SEO analysis skill with 26 sub-skills (22 core + 1 orchestrator +
-1 framework integration + 2 extension mirrors), 19 sub-agents (16 core + 1 framework
-integration + 2 extension mirrors), and 60 Python execution scripts.
+Claude SEO is a Tier 4 SEO analysis skill with 29 sub-skills (22 core + 1 orchestrator +
+1 framework integration + 5 extension mirrors), 20 sub-agents (16 core + 1 framework
+integration + 3 extension mirrors), and 70 Python execution scripts.
 
 ## Quick Reference
 
@@ -71,6 +71,7 @@ integration + 2 extension mirrors), and 60 Python execution scripts.
 | `/seo sitemap <url>` | XML sitemap analysis or generation |
 | `/seo images <url>` | Image SEO: on-page audit, SERP analysis, file optimization |
 | `/seo geo <url>` | AI Overviews / Generative Engine Optimization |
+| `/seo agentic <url>` | Agentic commerce & AI browsing readiness (WebMCP, Lighthouse Agentic) |
 | `/seo plan <type>` | Strategic SEO planning |
 | `/seo cluster <keyword>` | SERP-based semantic clustering and content architecture |
 | `/seo sxo <url>` | Search Experience Optimization: page-type analysis, personas |
@@ -96,7 +97,9 @@ integration + 2 extension mirrors), and 60 Python execution scripts.
 | `/seo profound [cmd]` | LLM brand-citation tracking (extension) |
 | `/seo seranking [cmd]` | AI share-of-voice tracking (extension) |
 | `/seo matomo [cmd] [args]` | Matomo Reporting API: GA4 alternative or supplement (extension) |
+| `/seo posthog [cmd]` | PostHog via MCP: GA4 alternative or supplement (extension) |
 | `/seo unlighthouse <url>` | Multi-page Lighthouse audits (extension) |
+| `/seo shopify [crawl\|check] <url>` | Signed crawl of a Shopify store you administer, then the audit (extension) |
 
 ## Using with Cursor / Cursor Cloud
 
@@ -110,7 +113,7 @@ provide execution capabilities.
 ./scripts/claude-seo run fetch_page.py https://example.com
 
 # HTML parsing for SEO elements
-./scripts/claude-seo run parse_html.py https://example.com
+./scripts/claude-seo run parse_html.py --url https://example.com
 
 # PageSpeed Insights
 ./scripts/claude-seo run pagespeed_check.py https://example.com --json
@@ -139,7 +142,7 @@ bash install.sh
 ## Architecture
 
 ```
-skills/                    # 26 sub-skills (auto-discovered)
+skills/                    # 29 sub-skills (auto-discovered)
   seo/SKILL.md            # Main orchestrator + routing
   seo-cluster/            # Semantic clustering (v1.9.0)
   seo-sxo/                # Search Experience Optimization (v1.9.0)
@@ -166,10 +169,13 @@ skills/                    # 26 sub-skills (auto-discovered)
   seo-flow/               # FLOW framework integration
   seo-dataforseo/         # DataForSEO (extension)
   seo-image-gen/          # AI images (extension)
-agents/                    # 19 subagents
-scripts/                   # 60 Python scripts, including the managed runtime
+  seo-bing/               # Bing Webmaster and IndexNow (extension)
+  seo-shopify/            # Shopify Crawler Access signed crawl (extension)
+  seo-posthog/            # PostHog analytics via MCP (extension)
+agents/                    # 20 subagents
+scripts/                   # 70 Python scripts, including the managed runtime
 schema/                    # JSON-LD templates
-extensions/                # 9 MCP extensions: DataForSEO, Firecrawl, Banana, Ahrefs, SE Ranking, Profound, Bing Webmaster, Matomo, Unlighthouse
+extensions/                # 11 extensions. 5 MCP: DataForSEO, Firecrawl, Banana, Ahrefs, PostHog. 6 non-MCP: SE Ranking, Profound, Bing Webmaster, Matomo, Unlighthouse, Shopify
 ```
 
 ## Key Principles
@@ -177,7 +183,7 @@ extensions/                # 9 MCP extensions: DataForSEO, Firecrawl, Banana, Ah
 1. **Progressive Disclosure**: Read SKILL.md for routing, load references on demand
 2. **Industry Detection**: Auto-detect SaaS, e-commerce, local, publisher, agency
 3. **Security**: All scripts call `validate_url()` for SSRF protection
-4. **Config location**: `~/.config/claude-seo/` for API credentials
+4. **Config location**: `~/.config/claude-seo/` for API credentials, or the directory in `CLAUDE_SEO_PROFILE_DIR`
 
 ## Credits
 
