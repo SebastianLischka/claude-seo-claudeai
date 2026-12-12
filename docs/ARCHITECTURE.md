@@ -6,14 +6,14 @@ Claude SEO follows Anthropic's official Claude Code skill specification with a m
 
 ## Directory Structure
 
-The plugin ships 26 sub-skills (22 core + 1 orchestrator + 1 framework integration + 2 extension mirrors) and 19 sub-agents (16 core + 1 framework integration + 2 extension mirrors).
+The plugin ships 29 sub-skills (22 core + 1 orchestrator + 1 framework integration + 5 extension mirrors) and 20 sub-agents (16 core + 1 framework integration + 3 extension mirrors).
 
 ```
 ~/.claude/plugins/.../claude-seo/
 ├── skills/
 │   ├── seo/                    # Main orchestrator
 │   │   ├── SKILL.md
-│   │   └── references/         # On-demand reference files (13 files)
+│   │   └── references/         # On-demand reference files (17 files)
 │   │
 │   ├── seo-audit/              # Full site audit (parallel subagents)
 │   ├── seo-page/               # Single page analysis
@@ -39,7 +39,10 @@ The plugin ships 26 sub-skills (22 core + 1 orchestrator + 1 framework integrati
 │   ├── seo-google/             # Google SEO APIs (GSC, PSI, CrUX, GA4)
 │   ├── seo-flow/               # FLOW framework integration (CC BY 4.0)
 │   ├── seo-dataforseo/         # DataForSEO MCP mirror (extension surface)
-│   └── seo-image-gen/          # Banana MCP mirror (extension surface)
+│   ├── seo-image-gen/          # Banana MCP mirror (extension surface)
+│   ├── seo-bing/               # Bing Webmaster + IndexNow mirror (extension surface)
+│   ├── seo-shopify/            # Shopify Crawler Access mirror (extension surface)
+│   └── seo-posthog/            # PostHog MCP mirror (extension surface)
 │
 └── agents/
     ├── seo-technical.md        # Crawlability, indexability, security
@@ -60,7 +63,8 @@ The plugin ships 26 sub-skills (22 core + 1 orchestrator + 1 framework integrati
     ├── seo-google.md           # GSC, PSI, CrUX, GA4 analyst
     ├── seo-flow.md             # FLOW framework prompt selection
     ├── seo-dataforseo.md       # DataForSEO MCP mirror
-    └── seo-image-gen.md        # Banana MCP mirror
+    ├── seo-image-gen.md        # Banana MCP mirror
+    └── seo-posthog.md          # PostHog MCP mirror
 ```
 
 ## Component Types
@@ -123,28 +127,34 @@ User request
 └───┬───┘ └───┬───┘ └───┬───┘ └───┬───┘ └───┬───┘ └───┬───┘ └───┬───┘
     │         │         │         │         │         │         │
     └─────────┴─────────┴────┬────┴─────────┴─────────┴─────────┘
+                             │  + 4 more always-on subagents (11 always-on):
+                             │  - seo-agentic    (always in full audits)
+                             │  - seo-sxo        (always in full audits)
+                             │  - seo-cluster    (always in full audits, Audit Mode)
+                             │  - seo-backlinks  (always: Common Crawl; Moz/Bing with creds)
                              │
                              │  Conditional spawns:
                              │  - seo-google     (Google API creds detected)
+                             │  - seo-matomo     (Matomo creds detected)
+                             │  - seo-posthog    (PostHog MCP connected)
                              │  - seo-local      (local business detected)
                              │  - seo-maps       (local + DataForSEO MCP)
-                             │  - seo-backlinks  (Moz/Bing/CC available)
-                             │  - seo-cluster    (content strategy signals)
-                             │  - seo-sxo        (always in full audits)
+                             │  - seo-dataforseo (DataForSEO MCP available)
                              │  - seo-drift      (baseline exists for URL)
                              │  - seo-ecommerce  (e-commerce detected)
                              ▼
                     ┌────────────────┐
-                    │  Aggregate     │
-                    │  Results       │
+                    │  Aggregate &   │
+                    │  Validate JSON │
                     └────────┬───────┘
                              │
                              ▼
-                    ┌────────────────┐
-                    │  Generate      │
-                    │  Health Score  │
-                    │  + Action Plan │
-                    └────────────────┘
+                    ┌────────────────────────────────────────┐
+                    │  Outputs ({domain}-audit/):            │
+                    │  FULL-AUDIT-REPORT.md, ACTION-PLAN.md, │
+                    │  audit-data.json, findings/, fixes/,   │
+                    │  A4 PDF & Interactive HTML Workbench   │
+                    └────────────────────────────────────────┘
 ```
 
 ### Individual Command
@@ -228,8 +238,11 @@ User Request (e.g., /seo page)
 
 Bundled tools are dispatched through `scripts/claude-seo` and
 `scripts/runtime.py`, never through a working-directory-relative Python command.
-The launcher resolves Python 3.10 or newer, while the standard-library runtime
-provides three operations: `run`, `setup`, and read-only `doctor`.
+The launcher resolves a Python in the supported range (3.11 to 3.14, set by
+`MIN_PYTHON` and `MAX_PYTHON` in `runtime.py`): `CLAUDE_SEO_PYTHON` if set,
+then the default interpreter if it is in range, then the newest versioned one.
+The standard-library runtime provides three operations: `run`, `setup`, and
+read-only `doctor`.
 
 The launcher lives in `scripts/` beside `runtime.py`, which it resolves as a
 sibling. A top-level `bin/` directory is not allowed: the claude.ai-hosted
@@ -256,7 +269,15 @@ It forwards arguments without a shell, preserves child exit codes, forces UTF-8
 child streams, and uses the same persistent Playwright browser directory created
 by setup.
 
-Extensions are opt-in add-ons that integrate external data sources via MCP servers. They live in `extensions/<name>/` and ship their own install / uninstall scripts.
+Scripts that open a headless browser (`render_page.py`, `capture_screenshot.py`,
+`analyze_visual.py`) launch Chromium only through `scripts/browser_proxy.py`, the
+local egress guard that validates and pins every Chromium connection. It is a
+helper module like `url_safety.py`, not a command. The Unlighthouse wrapper
+`scripts/unlighthouse_run.py` runs its crawl behind the same guard and preloads
+`scripts/unlighthouse_http_proxy.cjs`, the one Node file in `scripts/`, so the
+Unlighthouse CLI's own requests go through the guard as well.
+
+Extensions are opt-in add-ons that integrate external data sources. There are 11: 5 connect an MCP server (DataForSEO, Firecrawl, Banana, Ahrefs, PostHog) and 6 do not (SE Ranking, Profound, Bing Webmaster and Matomo use API keys; Unlighthouse and Shopify run locally). They live in `extensions/<name>/` and ship their own install / uninstall scripts.
 
 ```
 extensions/
@@ -278,7 +299,7 @@ extensions/
 │   ├── skills/seo-image-gen/SKILL.md
 │   ├── agents/seo-image-gen.md
 │   ├── scripts/              # Python fallback scripts (stdlib only)
-│   ├── references/           # 7 reference files (prompt engineering, models, presets)
+│   ├── references/           # 9 reference files (prompt engineering, models, presets)
 │   └── docs/BANANA-SETUP.md
 │
 ├── firecrawl/                # Firecrawl MCP for full-site crawling
@@ -301,6 +322,7 @@ extensions/
 │   ├── install.ps1
 │   ├── uninstall.sh
 │   ├── skills/seo-seranking/SKILL.md
+│   ├── scripts/              # Python helper scripts (seranking_auth.py, seranking_api.py)
 │   └── docs/SERANKING-SETUP.md
 │
 ├── profound/                 # Profound LLM citation tracking
@@ -308,21 +330,45 @@ extensions/
 │   ├── install.ps1
 │   ├── uninstall.sh
 │   ├── skills/seo-profound/SKILL.md
+│   ├── scripts/              # Python helper scripts (profound_auth.py, profound_api.py)
 │   └── docs/PROFOUND-SETUP.md
 │
-├── bing-webmaster/           # Bing Webmaster Tools + IndexNow
+├── bing-webmaster/           # Bing Webmaster Tools + IndexNow (skill mirrored in skills/seo-bing)
 │   ├── install.sh
 │   ├── install.ps1
 │   ├── uninstall.sh
 │   ├── skills/seo-bing/SKILL.md
 │   └── docs/BING-WEBMASTER-SETUP.md
 │
-└── unlighthouse/             # Multi-page Lighthouse runner (local)
+├── matomo/                   # Matomo Reporting API (GA4 alternative)
+│   ├── install.sh
+│   ├── install.ps1
+│   ├── uninstall.sh
+│   ├── skills/seo-matomo/SKILL.md
+│   ├── agents/seo-matomo.md
+│   └── docs/MATOMO-SETUP.md
+│
+├── posthog/                  # PostHog MCP analytics (skill and agent mirrored in skills/ and agents/)
+│   ├── install.sh
+│   ├── install.ps1
+│   ├── uninstall.sh
+│   ├── skills/seo-posthog/SKILL.md
+│   ├── agents/seo-posthog.md
+│   └── docs/POSTHOG-SETUP.md
+│
+├── unlighthouse/             # Multi-page Lighthouse runner (local)
+│   ├── install.sh
+│   ├── install.ps1
+│   ├── uninstall.sh
+│   ├── skills/seo-unlighthouse/SKILL.md
+│   └── docs/UNLIGHTHOUSE-SETUP.md
+│
+└── shopify/                  # Shopify Crawler Access signed crawl (skill mirrored in skills/seo-shopify)
     ├── install.sh
     ├── install.ps1
     ├── uninstall.sh
-    ├── skills/seo-unlighthouse/SKILL.md
-    └── docs/UNLIGHTHOUSE-SETUP.md
+    ├── skills/seo-shopify/SKILL.md
+    └── docs/SHOPIFY-SETUP.md
 ```
 
 ### Available Extensions
@@ -336,7 +382,10 @@ extensions/
 | **SE Ranking** | SE Ranking API | AI Share-of-Voice across ChatGPT, Gemini, Perplexity, AI Overviews, and AI Mode |
 | **Profound** | Profound API | LLM citation tracking with time-series data |
 | **Bing Webmaster** | Bing Webmaster Tools API | Bing Webmaster Tools + IndexNow URL submission |
+| **Matomo** | Matomo Reporting API | Organic traffic, landing pages, device, country and referrer reports from your own Matomo |
+| **PostHog** | PostHog MCP server (`mcp.posthog.com`) | Organic traffic, landing pages, device, country and referrer reports through read-only HogQL |
 | **Unlighthouse** | `unlighthouse@0.13.5` | Multi-page Lighthouse runner, runs locally |
+| **Shopify Crawler Access** | Local crawler, no package | Uncapped signed crawl of a Shopify store you administer |
 
 ### Extension Convention
 
@@ -345,5 +394,5 @@ extensions/
 3. Own `uninstall.sh` (and `uninstall.ps1` where present) that reverses installation
 4. Installs the sub-skill mirror to the plugin's skill directory
 5. Installs the sub-agent mirror to the plugin's agent directory (extensions that ship one; lighter extensions are skill-only)
-6. Merges MCP config into `~/.claude/settings.json` non-destructively
+6. MCP extensions merge their server entry into `~/.claude.json` non-destructively (PostHog uses `claude mcp add`); API-key extensions write only their `env` keys or their own config file
 7. MCP server versions are pinned (`@<version>`) for supply-chain stability
