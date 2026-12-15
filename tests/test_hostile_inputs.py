@@ -19,7 +19,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 pytest.importorskip("requests")
 pytest.importorskip("bs4")
 import agentic_check as ac  # noqa: E402
-import keywordseverywhere_api as ke  # noqa: E402
 import lighthouse_agentic as la  # noqa: E402
 import ucp_check  # noqa: E402
 
@@ -42,6 +41,36 @@ def test_deeply_nested_well_known_document_is_a_finding(monkeypatch):
     assert all(c["status"] == "fail" for c in checks)
 
 
+def test_json_depth_limit_is_independent_of_stack_size(monkeypatch):
+    """300 levels fail and 200 levels pass on every Python and C stack size."""
+    too_deep = "[" * 300 + "]" * 300
+    shallow = "[" * 200 + "]" * 200
+    assert ac.validate_ai_catalog(too_deep)["errors"] == [
+        f"malformed JSON: nested deeper than {ac.MAX_JSON_DEPTH} levels"]
+    assert ac.validate_ai_catalog(shallow)["errors"][0] == "root must be a JSON object"
+    for body, valid in ((too_deep, False), (shallow, True)):
+        monkeypatch.setattr(ac, "fetch", lambda url, headers=None, body=body: _rec(
+            200, body, {"content-type": "application/json"}))
+        checks, data = ac.audit_well_known("https://e.test")
+        assert all(row["valid_json"] is valid for row in data.values())
+
+
+def test_json_depth_scan_skips_brackets_inside_strings():
+    from url_safety import json_depth_exceeds
+    assert not json_depth_exceeds(json.dumps({"a": "[" * 1000, "b": "{\\\"[[["}))
+    assert json_depth_exceeds(json.dumps({"a": [[[]]]}), max_depth=3)
+    assert not json_depth_exceeds(json.dumps({"a": [[]]}), max_depth=3)
+
+
+def test_json_depth_scan_is_linear_on_unterminated_strings():
+    import time
+
+    from url_safety import json_depth_exceeds
+    start = time.monotonic()
+    assert not json_depth_exceeds('"\\' * 1_000_000)
+    assert time.monotonic() - start < 2.0
+
+
 def test_ucp_profile_hostile_shapes_do_not_crash():
     assert ucp_check.parse_profile(DEEP)["issues"]
     profile = {"ucp": {"version": "2026-08-25", "services": {"dev.ucp.shopping": [
@@ -58,27 +87,6 @@ def test_ucp_profile_hostile_shapes_do_not_crash():
         get.return_value.headers = {"Content-Type": "application/json"}
         report = ucp_check.audit_site("https://e.test", probe_endpoints=True)
     assert report["profile_present"]
-
-
-class _Resp:
-    def __init__(self, status, body):
-        self.status_code, self._body, self.text = status, body, ""
-
-    def json(self):
-        return self._body
-
-
-@pytest.mark.parametrize("body", [[1, 2], {"results": [1, "x", None]}, {"results": "nope"}])
-def test_keywordseverywhere_odd_success_bodies(body):
-    with patch.object(ke, "_post", return_value=_Resp(200, body)):
-        result = ke.get_rank(["example.com"], "opr_live_testkey")
-    assert result["status"] in ("error", "success")
-    assert "Traceback" not in json.dumps(result)
-
-
-def test_keywordseverywhere_never_echoes_a_malformed_key():
-    result = ke.get_rank(["example.com"], "SECRETKEY123\n")
-    assert "SECRETKEY123" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("data", [
@@ -117,15 +125,6 @@ def test_ucp_list_transport_is_an_issue_not_a_crash():
         "capabilities": {"dev.ucp.shopping.cart": [{"version": "v", "spec": "s", "schema": "s"}]}}}
     parsed = ucp_check.parse_profile(json.dumps(profile))
     assert "unknown-transport" in parsed["services"][0]["issues"]
-
-
-def test_keywordseverywhere_deep_json_success_body():
-    class Deep(_Resp):
-        def json(self):
-            return json.loads(DEEP)
-    with patch.object(ke, "_post", return_value=Deep(200, None)):
-        result = ke.get_rank(["example.com"], "opr_live_testkey")
-    assert result["status"] == "error"
 
 
 @pytest.mark.parametrize("category", [
@@ -201,5 +200,3 @@ def test_seeded_shape_fuzz_never_raises():
             ucp_check.parse_profile(raw)
             la.explain(la.extract_lhr(wrapped))
             la.summarize(la.extract_lhr(wrapped), "fuzz")
-            with patch.object(ke, "_post", return_value=_Resp(200, wrapped)):
-                ke.get_rank(["example.com"], "opr_live_testkey")
