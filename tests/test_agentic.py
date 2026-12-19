@@ -1,7 +1,7 @@
 """Tests for the seo-agentic scripts.
 
 Coverage:
-    scripts/lighthouse_agentic.py: the Lighthouse 13.5.0 fraction rules, run
+    scripts/lighthouse_agentic.py: the Lighthouse 13.8.0 fraction rules, run
         against a real PSI result (tests/fixtures) and synthetic edge cases.
     scripts/agentic_check.py: RFC 9309 group selection, Content-Signal parsing,
         Lighthouse llms-txt parity, ARD conformance, Link header parsing,
@@ -15,7 +15,10 @@ from __future__ import annotations
 import copy
 import json
 import os
+import random
+import re
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -99,8 +102,8 @@ def test_psi_wrapper_and_missing_category(lhr):
 
 def test_version_note_when_lighthouse_moves(lhr):
     data = copy.deepcopy(lhr)
-    data["lighthouseVersion"] = "13.6.0"
-    assert "13.6.0" in la.summarize(data, "file")["version_note"]
+    data["lighthouseVersion"] = "13.7.0"
+    assert "13.7.0" in la.summarize(data, "file")["version_note"]
 
 
 # --------------------------------------------------------------------------- robots.txt
@@ -174,6 +177,110 @@ def test_robots_5xx_is_a_p0_failure():
     assert checks[0]["status"] == "fail" and checks[0]["priority"] == "P0"
 
 
+def test_robots_429_is_inconclusive_not_all_allowed():
+    with patch.object(ac, "fetch", return_value=_rec(429, "", {"retry-after": "120"})):
+        checks, data = ac.audit_robots("https://example.com")
+    assert [c["id"] for c in checks] == ["robots-reachable"]
+    check = checks[0]
+    assert check["status"] == "warn" and check["priority"] == "P0"
+    assert check["evidence"] == {"status": 429, "inconclusive": True, "retry_after": "120"}
+    assert check["fix"].startswith("Inconclusive") and "not a missing file" in check["fix"]
+    assert "everything is allowed" not in check["fix"]
+    # Nothing was read, so no per-agent verdicts and no empty parse are reported.
+    assert data["inconclusive"] is True and "parsed" not in data and "agents" not in data
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 410])
+def test_other_4xx_robots_still_mean_no_robots_file(status):
+    with patch.object(ac, "fetch", return_value=_rec(status)):
+        checks, data = ac.audit_robots("https://example.com")
+    assert checks[0]["title"] == "robots.txt present" and checks[0]["status"] == "warn"
+    assert "everything is allowed" in checks[0]["fix"]
+    assert data["parsed"]["groups"] == [] and "inconclusive" not in data
+
+
+# RFC 9309 section 2.2.1 product tokens: case-insensitive, compared whole.
+
+
+@pytest.mark.parametrize(("value", "token"), [
+    ("GPTBot", "gptbot"),
+    ("gptbot", "gptbot"),
+    ("GPTBot/1.1", "gptbot"),          # version suffix is not part of the token
+    ("ClaudeBot*", "claudebot"),       # Google: googlebot* is equivalent to googlebot
+    ("GPTBot-Image", "gptbot-image"),  # "-" is a token character
+    ("Some_Bot 2.0", "some_bot"),
+    ("*", "*"),
+    (" * ", "*"),
+    ("*bot", ""),
+    ("008", ""),
+    ("", ""),
+])
+def test_product_token(value, token):
+    assert ac.product_token(value) == token
+
+
+def test_versioned_and_cased_user_agent_lines_select_the_named_group():
+    parsed = ac.parse_robots("User-agent: *\nAllow: /\n\n"
+                             "User-agent: GPTBot/1.1\nDisallow: /\n\n"
+                             "User-agent: cLaUdEbOt\nDisallow: /private\n")
+    gpt = ac.select_group(parsed, "GPTBot")
+    assert gpt["matched"] == "named" and not ac.is_allowed(gpt["rules"], "/")
+    claude = ac.select_group(parsed, "ClaudeBot")
+    assert claude["matched"] == "named" and claude["rules"] == [("disallow", "/private")]
+    assert ac.select_group(parsed, "PerplexityBot")["matched"] == "star"
+
+
+def test_trailing_star_in_a_user_agent_line_matches_the_bare_token():
+    parsed = ac.parse_robots("User-agent: *\nAllow: /\n\nUser-agent: ClaudeBot*\nDisallow: /\n")
+    claude = ac.select_group(parsed, "ClaudeBot")
+    assert claude["matched"] == "named" and not ac.is_allowed(claude["rules"], "/")
+    # It is not a wildcard: a longer token is a different product token.
+    assert ac.select_group(parsed, "ClaudeBot-Extra")["matched"] == "star"
+
+
+def test_a_token_that_is_a_prefix_of_another_bot_does_not_match():
+    parsed = ac.parse_robots("User-agent: *\nAllow: /\n\n"
+                             "User-agent: GPTBot-Image\nDisallow: /\n\n"
+                             "User-agent: Claude\nDisallow: /\n\n"
+                             "User-agent: OAI\nDisallow: /\n")
+    for token in ("GPTBot", "ClaudeBot", "Claude-User", "OAI-SearchBot"):
+        selected = ac.select_group(parsed, token)
+        assert selected["matched"] == "star" and ac.is_allowed(selected["rules"], "/"), token
+    assert ac.select_group(parsed, "gptbot-image")["matched"] == "named"
+
+
+def test_versioned_groups_merge_with_plain_ones():
+    parsed = ac.parse_robots("User-agent: GPTBot\nDisallow: /a\n\n"
+                             "User-agent: GPTBot/2.0\nDisallow: /b\n")
+    assert ac.select_group(parsed, "GPTBot")["rules"] == [("disallow", "/a"), ("disallow", "/b")]
+
+
+def test_audit_robots_uses_token_matching_and_lists_nonstandard_lines():
+    robots = ("User-agent: *\nContent-Signal: search=yes\nAllow: /\n\n"
+              "User-agent: OAI-SearchBot/1.3\nUser-agent: ClaudeBot*\nDisallow: /\n\n"
+              "User-agent: GPTBot-Image\nDisallow: /\n")
+    with patch.object(ac, "fetch", return_value=_rec(200, robots)):
+        checks, data = ac.audit_robots("https://example.com")
+    agents = {a["token"]: a for a in data["agents"]}
+    assert agents["OAI-SearchBot"]["group"] == "named" and not agents["OAI-SearchBot"]["root_allowed"]
+    assert agents["ClaudeBot"]["group"] == "named" and not agents["ClaudeBot"]["root_allowed"]
+    assert agents["GPTBot"]["group"] == "star" and agents["GPTBot"]["root_allowed"]
+    by_id = {c["id"]: c for c in checks}
+    evidence = by_id["robots-ai-groups"]["evidence"]
+    assert evidence["search_crawlers_blocked_at_root"] == ["OAI-SearchBot"]
+    assert evidence["nonstandard_user_agent_lines"] == ["OAI-SearchBot/1.3", "ClaudeBot*"]
+    assert data["nonstandard_user_agent_lines"] == ["OAI-SearchBot/1.3", "ClaudeBot*"]
+    # The named groups carry no Content-Signal while the star group does.
+    assert set(by_id["content-signal"]["evidence"]["named_groups_without_signal"]) == {
+        "OAI-SearchBot", "ClaudeBot"}
+
+
+def test_plain_robots_has_no_nonstandard_lines():
+    with patch.object(ac, "fetch", return_value=_rec(200, ROBOTS)):
+        checks, data = ac.audit_robots("https://example.com")
+    assert data["nonstandard_user_agent_lines"] == []
+
+
 # --------------------------------------------------------------------------- llms.txt
 
 
@@ -182,8 +289,11 @@ GOOD_LLMS = "# Example\n\n> A site.\n\n## Docs\n\n- [Guide](https://example.com/
 
 @pytest.mark.parametrize(("status", "content", "expected"), [
     (404, None, "not-applicable"),
+    (410, None, "not-applicable"),
+    (429, None, "fail"),  # Lighthouse 13.6.0: rate limiting is the site's answer, not N/A
     (500, None, "fail"),
     (None, None, "fail"),
+    (200, None, "fail"),  # 13.6.0 scored a body-less 200 as 0 instead of throwing
     (200, GOOD_LLMS, "pass"),
     (200, "No heading here but a [link](https://x.y) and enough text to pass length", "fail"),
     (200, "# Title only, long enough to pass the fifty character rule", "fail"),
@@ -192,6 +302,12 @@ GOOD_LLMS = "# Example\n\n> A site.\n\n## Docs\n\n- [Guide](https://example.com/
 ])
 def test_llms_txt_matches_lighthouse(status, content, expected):
     assert ac.evaluate_llms_txt(status, content)["lighthouse"] == expected
+
+
+def test_llms_txt_429_reports_the_status_and_keeps_format_notes_empty():
+    result = ac.evaluate_llms_txt(429, GOOD_LLMS)
+    assert result["lighthouse"] == "fail" and result["errors"] == ["HTTP 429"]
+    assert result["format_notes"] == []
 
 
 # --------------------------------------------------------------------------- ARD
@@ -211,7 +327,7 @@ VALID_CATALOG = {
 
 def test_valid_catalog():
     result = ac.validate_ai_catalog(json.dumps(VALID_CATALOG))
-    assert result == {"errors": [], "warnings": [], "entries": 1}
+    assert result == {"errors": [], "warnings": [], "infos": [], "entries": 1}
 
 
 def test_catalog_errors():
@@ -222,10 +338,14 @@ def test_catalog_errors():
     entry["representativeQueries"] = ["only one"]
     bad["collections"] = []
     result = ac.validate_ai_catalog(json.dumps(bad))
-    assert len(result["errors"]) == 3
-    assert result["warnings"]
+    # Lighthouse 13.8.0: a bad identifier and url plus data are errors; one query and a
+    # top-level 'collections' are warnings (13.5.0 made 'collections' an error).
+    assert len(result["errors"]) == 2
+    assert any("collections" in w for w in result["warnings"])
+    assert any("1 representativeQueries" in w for w in result["warnings"])
     assert ac.validate_ai_catalog("{not json")["errors"]
-    assert ac.validate_ai_catalog('{"entries": []}')["errors"] == ["missing required 'specVersion'"]
+    # 13.6.0 dropped the root specVersion requirement.
+    assert ac.validate_ai_catalog('{"entries": []}')["errors"] == []
 
 
 def test_ard_not_applicable_without_signal():
@@ -239,6 +359,47 @@ def test_ard_signalled_but_missing_fails():
         checks, data = ac.audit_ard("https://example.com", ["/catalog.json"], {})
     assert checks[0]["status"] == "fail"
     assert data["catalog_url"] == "https://example.com/catalog.json"
+
+
+def _ard_fetch(by_suffix):
+    def fake(url, headers=None):
+        for suffix, rec in by_suffix.items():
+            if url.endswith(suffix):
+                return rec
+        return _rec(404)
+    return fake
+
+
+def test_ard_reads_the_well_known_ard_path_without_a_signal():
+    with patch.object(ac, "fetch", side_effect=_ard_fetch({
+            "/.well-known/ard.json": _rec(200, json.dumps(VALID_CATALOG))})):
+        checks, data = ac.audit_ard("https://example.com", [], {})
+    assert checks[0]["status"] == "pass"
+    assert data["catalog_url"] == "https://example.com/.well-known/ard.json"
+    assert data["discovery_source"] == "wellKnown" and not data["legacy"]
+
+
+def test_ard_legacy_well_known_location_only_warns():
+    with patch.object(ac, "fetch", side_effect=_ard_fetch({
+            "/.well-known/ai-catalog.json": _rec(200, json.dumps(VALID_CATALOG))})):
+        checks, data = ac.audit_ard("https://example.com", [], {})
+    assert checks[0]["status"] == "warn" and data["legacy"]
+    assert "/.well-known/ard.json" in checks[0]["fix"]
+
+
+def test_ard_server_error_without_a_signal_fails():
+    with patch.object(ac, "fetch", side_effect=_ard_fetch({"ard.json": _rec(500)})):
+        checks, _ = ac.audit_ard("https://example.com", [], {})
+    assert checks[0]["status"] == "fail"
+
+
+def test_ard_rel_ard_link_is_an_explicit_signal():
+    page = {"soup_links": {"ard_links": ["/manifest/ard.json"]}}
+    with patch.object(ac, "fetch", side_effect=_ard_fetch({
+            "/manifest/ard.json": _rec(200, json.dumps(VALID_CATALOG))})):
+        checks, data = ac.audit_ard("https://example.com", [], page)
+    assert data["signalled"] and checks[0]["status"] == "pass"
+    assert data["catalog_url"] == "https://example.com/manifest/ard.json"
 
 
 # --------------------------------------------------------------------------- markup
@@ -531,3 +692,225 @@ def test_content_signal_policy_equivalence_randomized() -> None:
         robots = rng.choice(["\n", "\r\n"]).join(lines) + "\n"
         draft = af.add_content_signal(robots, "search=yes")["robots_txt"]
         assert _policy(draft) == _policy(robots), robots
+
+
+def test_fix_robots_refuses_to_draft_from_nothing_on_429(monkeypatch):
+    """A rate-limited robots.txt is not a missing one: no blank-slate draft."""
+    monkeypatch.setattr(af, "fetch", lambda url: {"status": 429, "text": "", "error": None})
+    monkeypatch.setattr(sys, "argv", ["agentic_fix.py", "robots", "https://example.com/"])
+    with pytest.raises(SystemExit) as exc:
+        af.main()
+    assert "Could not read robots.txt" in str(exc.value)
+
+
+# --------------------------------------------------------------------------- hostile input
+#
+# Fetched text is hostile and one body is at most ac.MAX_BODY (2,000,000 bytes).
+# Each case below was quadratic or worse before the parser was made linear.
+
+HOSTILE_CHARS = 2_000_000
+# Headers are not bodies: http.client stops a header line at 65,536 bytes, and
+# repeated Link headers are joined, so three full lines stand in for a long one.
+HOSTILE_HEADER_CHARS = 200_000
+
+
+def _seconds(fn, *args) -> float:
+    started = time.monotonic()
+    fn(*args)
+    return time.monotonic() - started
+
+
+def _repeat(unit: str, chars: int = HOSTILE_CHARS) -> str:
+    return unit * (chars // len(unit))
+
+
+@pytest.mark.parametrize("pattern", [
+    _repeat("*") + "x", "/" + _repeat("*") + "x$", _repeat("*a"), _repeat("*/") + "x",
+    _repeat("/*") + "$", _repeat("a"), _repeat("$"),
+], ids=[
+    "stars-x", "slash-stars-x-anchor", "star-a-repeat", "star-slash-x",
+    "slash-star-anchor", "a-repeat", "dollar-repeat",
+])
+def test_a_hostile_robots_wildcard_rule_is_matched_in_linear_time(pattern):
+    """The rule used to become a regex such as ``^.*.*.*x``.
+
+    The work is linear (about 0.4 s for the slowest full-size case on a desktop),
+    but a loaded CI runner has taken just over 2 s, so the limit leaves headroom.
+    The regex form took minutes or more, so 10 s still catches a regression.
+    """
+    assert _seconds(ac.is_allowed, [("disallow", pattern)], "/" * 64) < 10
+    robots = f"User-agent: *\nDisallow: {pattern}\nAllow: {pattern}\n"
+    with patch.object(ac, "fetch", return_value=_rec(200, robots)):
+        assert _seconds(ac.audit_robots, "https://example.com") < 10
+
+
+def _robots_regex_reference(pattern: str, path: str) -> bool:
+    """The wildcard match as first written: a regex built from the rule."""
+    anchored = pattern.endswith("$")
+    body = pattern[:-1] if anchored else pattern
+    regex = "^" + ".*".join(re.escape(part) for part in body.split("*"))
+    regex += "$" if anchored else ""
+    return re.match(regex, path) is not None
+
+
+def test_robots_wildcard_match_agrees_with_the_original_regex():
+    rng = random.Random(260)
+    for _ in range(40_000):
+        pattern = "".join(rng.choice("/ab*$.") for _ in range(rng.randint(0, 7)))
+        path = "".join(rng.choice("/ab.$") for _ in range(rng.randint(0, 9)))
+        assert ac._pattern_matches(pattern, path) is _robots_regex_reference(pattern, path), (
+            pattern, path)
+
+
+@pytest.mark.parametrize("unit", [
+    "<div ", "<div", '<div id="root" ', "<div>", "></div>", '<div a id="app">\n',
+    'id="root"', "<div x>   ",
+])
+def test_a_hostile_page_is_checked_for_a_js_shell_in_linear_time(unit):
+    for html in (_repeat(unit), _repeat(unit) + ">", '<div id="root" ' + _repeat(unit) + "></span>"):
+        assert _seconds(ac.js_shell_marker, html) < 2
+    assert ac.js_shell_marker('<div id="root" ' + _repeat("<div ") + "> </div>")
+    assert not ac.js_shell_marker('<div id="root" ' + _repeat("<div ") + "> x</div>")
+
+
+def test_js_shell_marker_agrees_with_the_original_regex():
+    pieces = ["<div", "<DIV", " ", "\n", ">", "</div>", "</DIV>", 'id="root"', "id='app'",
+              'id="__next"', 'ID="__NUXT"', 'id="roots"', 'data-id="app"', "x", "<", "<p>",
+              "Enable JavaScript", "you need to enable javascript", 'class="a"', "<divider"]
+    rng = random.Random(260)
+    for _ in range(40_000):
+        html = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 10)))
+        assert ac.js_shell_marker(html) is bool(ac.JS_SHELL.search(html)), html
+    assert ac.js_shell_marker('<div class="app" id="root" data-x="1">\n  </div>')
+    assert not ac.js_shell_marker('<div id="root"><p>Rendered</p></div>')
+
+
+@pytest.mark.parametrize("unit", ["<", "<a", "<a>", "<a>;", '<a>; rel="', "<a>;a ", ">", ";a="])
+def test_a_hostile_link_header_is_parsed_in_linear_time(unit):
+    header = _repeat(unit, HOSTILE_HEADER_CHARS)
+    assert _seconds(ac.parse_link_header, header) < 2
+    assert _seconds(ac.parse_link_header, '</c.json>; rel="ai-catalog", ' + header) < 2
+
+
+def test_many_catalog_links_do_not_stall_the_link_signals():
+    """Each catalog link used to rebuild the list of every header link."""
+    count = 5_000
+    header = ", ".join(f'<https://e.test/c{n}.json>; rel="ai-catalog"' for n in range(count))
+    html = "".join(f'<link rel="ai-catalog" href="/h{n}.json">' for n in range(count))
+    started = time.monotonic()
+    signals = ac._link_signals(ac._soup(html), header, "https://e.test/")
+    assert time.monotonic() - started < 2
+    assert len(signals["ai_catalog_links"]) == 2 * count
+    assert signals["ai_catalog_html"] == [f"https://e.test/h{n}.json" for n in range(count)]
+
+
+def test_the_hostile_cases_are_full_size():
+    assert HOSTILE_CHARS >= ac.MAX_BODY
+
+
+# Lighthouse 13.8.0 behaviour (issue #550, PR #551)
+
+def test_ard_fetches_only_the_first_advertised_link_per_source():
+    """Lighthouse takes the first link per relation, so many links cost at most seven fetches."""
+    many = [f"/m{n}.json" for n in range(1_000)]
+    page = {"soup_links": {"ard_links": many, "ard_header_links": many,
+                           "ai_catalog_html": many, "ai_catalog_header_links": many}}
+    seen = []
+
+    def fake(url, headers=None):
+        seen.append(url)
+        return _rec(404)
+
+    with patch.object(ac, "fetch", side_effect=fake):
+        checks, data = ac.audit_ard("https://example.com", [f"/a{n}.json" for n in range(50)], page)
+    assert len(seen) <= 7
+    assert "https://example.com/m1.json" not in seen
+    assert seen[0] == "https://example.com/a0.json"
+    assert checks[0]["status"] == "fail"
+
+
+def test_ard_reads_only_the_first_agentmap_line():
+    with patch.object(ac, "fetch", side_effect=_ard_fetch({
+            "/second.json": _rec(200, json.dumps(VALID_CATALOG))})):
+        checks, data = ac.audit_ard("https://example.com", ["/first.json", "/second.json"], {})
+    assert data["catalog_url"] != "https://example.com/second.json"
+    assert checks[0]["status"] == "fail"
+
+
+def test_ard_falls_through_a_failed_signal_to_the_well_known_path_and_warns():
+    page = {"soup_links": {"ard_links": ["/gone.json"]}}
+    with patch.object(ac, "fetch", side_effect=_ard_fetch({
+            "/.well-known/ard.json": _rec(200, json.dumps(VALID_CATALOG))})):
+        checks, data = ac.audit_ard("https://example.com", [], page)
+    assert data["discovery_source"] == "wellKnown"
+    assert [f["source"] for f in data["failed_sources"]] == ["htmlLink"]
+    assert checks[0]["status"] == "warn"
+
+
+def test_ard_failed_sources_keep_the_fallback_when_nothing_loads():
+    # Lighthouse's failedSources() lists the advertised attempt it falls back to.
+    page = {"soup_links": {"ard_links": ["/gone.json"]}}
+    with patch.object(ac, "fetch", side_effect=_ard_fetch({})):
+        checks, data = ac.audit_ard("https://example.com", [], page)
+    assert checks[0]["status"] == "fail"
+    assert data["discovery_source"] == "htmlLink"
+    assert [f["source"] for f in data["failed_sources"]] == ["htmlLink"]
+
+
+def test_ard_urn_accepts_a_kind_and_slashes_in_the_name():
+    catalog = copy.deepcopy(VALID_CATALOG)
+    catalog["entries"][0]["identifier"] = "urn:air:example.com:tools/search:mcp"
+    assert ac.validate_ai_catalog(json.dumps(catalog))["errors"] == []
+
+
+def test_ard_media_type_classes():
+    catalog = copy.deepcopy(VALID_CATALOG)
+    catalog["entries"][0]["type"] = "application/x-acme-agent+json"
+    result = ac.validate_ai_catalog(json.dumps(catalog))
+    assert result["errors"] == [] and result["warnings"] == [] and len(result["infos"]) == 1
+    catalog["entries"][0]["type"] = "application/mcp-server+json"
+    result = ac.validate_ai_catalog(json.dumps(catalog))
+    assert any("application/mcp-server-card+json" in w for w in result["warnings"])
+    catalog["entries"][0]["type"] = "text/html"
+    assert ac.validate_ai_catalog(json.dumps(catalog))["warnings"]
+
+
+@pytest.mark.parametrize("media_type,param", [
+    ("application/ai-catalog+json; charset=utf-8", "charset"),
+    ("application/mcp-server-card+json; version=2", "version"),
+    ('text/markdown; profile="urn:air:agent-skills"; charset=utf-8', "charset"),
+])
+def test_ard_standard_media_type_with_extra_parameters_warns(media_type, param):
+    # ard.js keeps a Map of expected parameters, and an empty Map is truthy,
+    # so a standard base with unexpected parameters is a warning, not info.
+    severity, message = ac._classify_media_type(media_type)
+    assert severity == "warning"
+    assert "unrecognized parameters: " + param in message
+    catalog = copy.deepcopy(VALID_CATALOG)
+    catalog["entries"][0]["type"] = media_type
+    result = ac.validate_ai_catalog(json.dumps(catalog))
+    assert result["infos"] == [] and len(result["warnings"]) == 1
+
+
+def test_ard_catalog_rejects_non_json_numbers():
+    # JSON.parse rejects NaN and Infinity; Python's json module accepts them.
+    errors = ac.validate_ai_catalog('{"entries": [], "x": NaN}')["errors"]
+    assert errors and "NaN" in errors[0]
+
+
+@pytest.mark.parametrize("body,ctype", [
+    ("<!DOCTYPE html><html><head><title>Not found</title></head><body># Docs\n"
+     "[a](https://example.com) padding padding padding</body></html>", "text/html"),
+    ("  <html lang=en># Title\n[a](b) and enough text to pass the length rule.", "text/plain"),
+    ("<head><title>Just a moment...</title></head>\n# Title\n[a](b) plus more text here.",
+     "text/html; charset=utf-8"),
+])
+def test_llms_txt_served_as_html_fails(body, ctype):
+    verdict = ac._lighthouse_llms_txt(200, body, ctype)
+    assert verdict["lighthouse"] == "fail"
+    assert verdict["errors"] == [ac.LLMS_HTML_ERROR]
+
+
+def test_llms_txt_with_an_html_tag_but_a_text_content_type_is_markdown():
+    body = "<head> is a tag name\n# Title\n\n[Docs](https://example.com/docs) and more words."
+    assert ac._lighthouse_llms_txt(200, body, "text/plain")["lighthouse"] == "pass"
