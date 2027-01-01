@@ -101,12 +101,11 @@ def test_audit_page_counts_pattern_hits() -> None:
 @pytest.mark.parametrize(
     "name,skill_dir",
     [
-        ("ahrefs", "seo-ahrefs"),
-        ("seranking", "seo-seranking"),
-        ("profound", "seo-profound"),
         ("bing-webmaster", "seo-bing"),
         ("matomo", "seo-matomo"),
+        ("posthog", "seo-posthog"),
         ("unlighthouse", "seo-unlighthouse"),
+        ("shopify", "seo-shopify"),
     ],
 )
 def test_extension_has_install_skill_and_docs(name: str, skill_dir: str) -> None:
@@ -132,8 +131,7 @@ _POSIX_ONLY = pytest.mark.skipif(
 
 @_POSIX_ONLY
 @pytest.mark.parametrize(
-    "name", ["ahrefs", "seranking", "profound", "bing-webmaster", "matomo",
-            "unlighthouse"],
+    "name", ["bing-webmaster", "matomo", "posthog", "unlighthouse", "shopify"],
 )
 def test_extension_install_script_is_executable(name: str) -> None:
     install = _REPO_ROOT / "extensions" / name / "install.sh"
@@ -163,12 +161,11 @@ def test_every_extension_install_and_uninstall_is_executable() -> None:
 @pytest.mark.parametrize(
     "name,skill_dir",
     [
-        ("ahrefs", "seo-ahrefs"),
-        ("seranking", "seo-seranking"),
-        ("profound", "seo-profound"),
         ("bing-webmaster", "seo-bing"),
         ("matomo", "seo-matomo"),
+        ("posthog", "seo-posthog"),
         ("unlighthouse", "seo-unlighthouse"),
+        ("shopify", "seo-shopify"),
     ],
 )
 def test_extension_skillmd_has_required_frontmatter(
