@@ -10,7 +10,7 @@ banana Creative Director pipeline.
 > for SEO-specific use cases. Install the standalone skill for general-purpose image generation.
 
 - **Claude SEO** installed (`~/.claude/skills/seo/`)
-- **Node.js 20+** with npx
+- **Node.js 22+** with npx
 - **Google AI API key** (free at [aistudio.google.com/apikey](https://aistudio.google.com/apikey))
 - **ImageMagick** (optional, for post-processing)
 
@@ -69,7 +69,7 @@ an optimized prompt using a proven 6-component Reasoning Brief system:
 ## Post-Generation SEO Checklist
 
 After every generation, Claude provides:
-- Alt text suggestion (keyword-rich, descriptive)
+- Alt text suggestion (descriptive, names the subject)
 - SEO-friendly file naming convention
 - WebP conversion command
 - ImageObject schema snippet

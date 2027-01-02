@@ -33,7 +33,7 @@ DataForSEO uses a credit-based system:
 
 | Endpoint Type | Approximate Cost |
 |--------------|-----------------|
-| SERP (single query) | $0.001-0.003 |
+| Google Organic Live (10 results) | $0.002, then $0.004 from 2026-12-21 unless you send `"resolve_poisoned_results": false` |
 | Keyword volume (per keyword) | $0.0005-0.002 |
 | Backlink summary | $0.002-0.005 |
 | Backlink list | $0.005-0.01 |
@@ -49,7 +49,7 @@ If the installer's auto-configuration fails, add this to `~/.claude.json`:
   "mcpServers": {
     "dataforseo": {
       "command": "npx",
-      "args": ["-y", "dataforseo-mcp-server"],
+      "args": ["-y", "dataforseo-mcp-server@2.8.10"],
       "env": {
         "DATAFORSEO_USERNAME": "<account-username>",
         "DATAFORSEO_PASSWORD": "your-api-password",
